@@ -1,0 +1,257 @@
+#include "vs1053.h"
+#include <stdio.h>
+
+//调试打印开关：0=关 1=开
+//printf 走 USART1，与上位机协议共用同一条串口
+#ifndef SD_DEBUG_PRINT
+#define SD_DEBUG_PRINT  0
+#endif
+#if !SD_DEBUG_PRINT
+//C90 不支持变参宏，用空变参函数替换 printf（变参函数 C90 支持）
+static void VS_DbgNoop(const char *fmt, ...){ (void)fmt; }
+#define printf  VS_DbgNoop
+#endif
+
+
+
+static uint8_t VS_SPI_RW_Byte(uint8_t dat){
+	uint8_t ret;
+	HAL_SPI_TransmitReceive(&hspi2,&dat,&ret,1,HAL_MAX_DELAY);
+	return ret;
+}
+
+//中断里用的字节收发：直写寄存器，不走 HAL
+//HAL 单字节开销约 10us，32 字节要 320us，超过 TIM3 的 250us 中断周期
+static uint8_t VS_SPI_RW_Byte_Fast(uint8_t dat){
+	SPI_TypeDef *spi = VS_SPI_HANDLE.Instance;
+
+	while((spi->SR & SPI_SR_TXE) == 0u)  { }        //等发送缓冲空
+	*(__IO uint8_t *)&spi->DR = dat;                //8 位数据帧，按字节写 DR
+	while((spi->SR & SPI_SR_RXNE) == 0u) { }        //等收完这一个字节
+	return *(__IO uint8_t *)&spi->DR;
+}
+
+//主循环访问 SPI2 时的临界区
+//数据泵在 TIM3 中断里也用 hspi2，这里只关 TIM3 更新中断，不动全局中断
+#define VS_ENTER_CS()   __HAL_TIM_DISABLE_IT(&htim3, TIM_IT_UPDATE)
+#define VS_EXIT_CS()    __HAL_TIM_ENABLE_IT(&htim3, TIM_IT_UPDATE)
+
+static uint8_t VS_WAITDREQ(uint32_t timeout){
+    uint32_t start=HAL_GetTick();
+    while(!DREQ_IS_H()){
+        if(HAL_GetTick()-start>timeout){
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void VS_WriteReg(uint8_t addr,uint16_t data){
+    if(!VS_WAITDREQ(VS_DREQ_TIMEOUT)) return;
+    VS_ENTER_CS();                    //独占 SPI2，挡住 TIM3 的数据泵
+    SCI_SELECT();
+    VS_SPI_RW_Byte(0x02);
+    VS_SPI_RW_Byte(addr);
+    VS_SPI_RW_Byte((uint8_t)(data>>8));
+    VS_SPI_RW_Byte((uint8_t)(data&0xFF));
+    SCI_DESELECT();
+    VS_EXIT_CS();
+}
+
+uint16_t VS_ReadReg(uint8_t addr){
+    uint16_t ret;
+    if(!VS_WAITDREQ(VS_DREQ_TIMEOUT)) return 0xFF;
+    VS_ENTER_CS();                    //独占 SPI2，挡住 TIM3 的数据泵
+    SCI_SELECT();
+    VS_SPI_RW_Byte(0x03);
+    VS_SPI_RW_Byte(addr);
+    ret=VS_SPI_RW_Byte(0xFF)<<8;
+    ret|=VS_SPI_RW_Byte(0xFF);
+    SCI_DESELECT();
+    VS_EXIT_CS();
+    return ret;
+}
+
+void VS_HardReset(void){
+    RST_L();
+    HAL_Delay(2);
+    RST_H();
+    HAL_Delay(5);
+    VS_WAITDREQ(500);
+}
+
+void VS_SoftReset(void){
+    VS_WriteReg(SCI_MODE,SM_RESET|SM_SDINEW);
+    HAL_Delay(2);
+    VS_WAITDREQ(500);
+}
+
+void VS_Init(void){
+    XCS_H();
+    XDCS_H();
+    RST_H();
+
+    __HAL_SPI_DISABLE(&VS_SPI_HANDLE);
+    MODIFY_REG(VS_SPI_HANDLE.Instance->CR1,SPI_CR1_BR,SPI_BAUDRATEPRESCALER_32);
+    __HAL_SPI_ENABLE(&VS_SPI_HANDLE);
+
+    VS_HardReset();
+    printf("DBG: DREQ after HR=%d\r\n", DREQ_IS_H()?1:0);
+    VS_SoftReset();
+
+    VS_WriteReg(SCI_MODE,SM_SDINEW|SM_LAYER12);
+
+    if(!VS_TestSPI()){
+        while(1) printf("fail\r\n");
+    }
+    printf("success");
+
+    VS_WriteReg(SCI_CLOCKF,VS_CLOCKF_VALUE);
+    HAL_Delay(1);
+    VS_WAITDREQ(500);
+
+
+    __HAL_SPI_DISABLE(&VS_SPI_HANDLE);
+    MODIFY_REG(VS_SPI_HANDLE.Instance->CR1,SPI_CR1_BR,SPI_BAUDRATEPRESCALER_32);
+    __HAL_SPI_ENABLE(&VS_SPI_HANDLE);
+
+
+    VS_SetVolume(0x30,0x30);
+}                 
+
+void VS_SetVolume(uint8_t left,uint8_t right){
+    VS_WriteReg(SCI_VOL,((uint16_t)left<<8|(uint16_t)right));
+}
+
+
+
+
+
+
+//时钟泵，定时检查dreq电平来进行数据传输，不死等
+void VS_PumpInit(void){
+    HAL_TIM_Base_Start_IT(&htim3);
+}
+
+static const uint8_t *pump_buf =NULL;
+static uint16_t       pump_len =0;
+static uint16_t       pump_sent=0;
+
+
+
+static uint16_t VS_Feed_NonBlock(const uint8_t *buf,uint16_t len){
+    uint16_t chunk=len;
+    uint16_t i;
+    //vs1053一次性只能写入32字节
+    if(chunk>32) chunk=32;
+    if(chunk==0) return 0;
+    if(!DREQ_IS_H()) return 0;
+
+    SDI_SELECT();
+    for(i=0;i<chunk;i++){
+        VS_SPI_RW_Byte_Fast(buf[i]);   //中断里走寄存器直写
+    }
+    while(VS_SPI_HANDLE.Instance->SR & SPI_SR_BSY){ }   //等最后一位移完再抬片选
+    SDI_DESELECT();
+
+    return chunk;
+}
+
+//把数据存入静态数组中，重置sent
+void VS_PumpSetBuffer(const uint8_t *buf,uint16_t len){
+    pump_buf=buf;
+    pump_len=len;
+    pump_sent=0;
+}
+
+void VS_PumpHandler(void){
+    uint16_t n;
+
+    if(pump_buf==NULL) return;
+    n=VS_Feed_NonBlock(pump_buf+pump_sent,pump_len-pump_sent);
+    if(n==0) return;
+
+    pump_sent+=n;
+
+    //已发送字节超过数据长度
+    if(pump_sent>=pump_len){
+        pump_buf=NULL;
+        pump_len=0;
+        pump_sent=0;
+        VS_BufferEmpty();
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+uint8_t VS_TestSPI(void){
+    uint16_t st=VS_ReadReg(SCI_STATUS);
+    printf("DBG: STATUS=0x%04X DREQ=%d\r\n", st, DREQ_IS_H()?1:0);
+    return (((st & SS_VER_MASK) >> 4) == 4) ? 1 : 0;
+}
+
+void VS_SendData(const uint8_t *buf, uint16_t len)
+{
+    uint16_t sent  = 0;
+    uint16_t chunk;
+    uint16_t i;                          /* C90 要求声明在块首（Keil ARMCC5 默认 C90） */
+
+    while (sent < len) {
+        chunk = len - sent;
+        if (chunk > 32) chunk = 32;      /* 一次最多 32 字节 */
+
+        if (!VS_WAITDREQ(VS_DREQ_TIMEOUT)) return;
+
+        SDI_SELECT();
+        for (i = 0; i < chunk; i++) {
+            VS_SPI_RW_Byte(buf[sent + i]);
+        }
+        SDI_DESELECT();
+
+        sent += chunk;
+    }
+}
+
+// void VS_SineTest(uint8_t n, uint16_t ms)
+// {
+//     const uint8_t start[8] = {0x53, 0xEF, 0x6E, n, 0x00, 0x00, 0x00, 0x00};
+//     const uint8_t stop[8]  = {0x45, 0x78, 0x69, 0x74, 0x00, 0x00, 0x00, 0x00};
+//     uint8_t  silence[32];
+//     uint8_t  i;
+//     uint32_t t0;
+
+//     for (i = 0; i < 32; i++) silence[i] = 0x00;
+
+//     VS_WriteReg(SCI_MODE, SM_SDINEW | SM_TESTS);   /* 开 SDI 测试 */
+
+//     /* 发启动序列（这 8 个字节必须走 SDI，不是 SCI） */
+//     if (!VS_WAITDREQ(VS_DREQ_TIMEOUT)) return;
+//     SDI_SELECT();
+//     for (i = 0; i < 8; i++) VS_SPI_RW_Byte(start[i]);
+//     SDI_DESELECT();
+
+//     /* 持续发声。发什么内容无所谓，只要有时钟在跑，这里发 0 保持静默底噪。 */
+//     t0 = HAL_GetTick();
+//     while (HAL_GetTick() - t0 < ms) {
+//         VS_SendData(silence, 32);
+//     }
+
+//     /* 发停止序列 */
+//     if (!VS_WAITDREQ(VS_DREQ_TIMEOUT)) return;
+//     SDI_SELECT();
+//     for (i = 0; i < 8; i++) VS_SPI_RW_Byte(stop[i]);
+//     SDI_DESELECT();
+
+//     /* 恢复正常工作模式 */
+//     VS_WriteReg(SCI_MODE, SM_SDINEW | SM_LAYER12);
+// }
